@@ -4,7 +4,32 @@ A notification service built with **FastAPI**, **PostgreSQL**, **SQLAlchemy 2.0 
 
 **Phase 1 goal:** one endpoint, `POST /api/v1/notifications`. It validates the request, saves a row in the `notifications` table and returns the saved notification to the client with `201 Created`.
 
-This README describes the design and lists the steps. It has no implementation code, because you're writing that yourself.
+This README describes the design and the steps used to build it.
+
+## Quick start
+
+Run from `notification-sys/`:
+
+```powershell
+conda activate agentic-ai
+```
+```powershell
+pip install -r requirements.txt
+```
+```powershell
+Copy-Item .env.example .env   # then fill in real values (they must match docker-compose.yaml)
+```
+```powershell
+docker compose up -d
+```
+```powershell
+alembic upgrade head
+```
+```powershell
+uvicorn app.main:app --reload
+```
+
+Open http://localhost:8000/docs to try the endpoint.
 
 ---
 
@@ -88,7 +113,7 @@ notification-sys/
 │   │   └── config.py               # Settings (pydantic-settings) reads .env
 │   ├── db/
 │   │   ├── __init__.py
-│   │   ├── base.py                 # DeclarativeBase + imports all models (for Alembic)
+│   │   ├── base.py                 # DeclarativeBase only (no model imports here)
 │   │   └── session.py              # engine, SessionLocal, get_db() dependency
 │   ├── models/
 │   │   ├── __init__.py
@@ -115,7 +140,7 @@ notification-sys/
 │   ├── script.py.mako
 │   └── versions/                   # migration files live here
 ├── alembic.ini
-├── docker-compose.yml              # PostgreSQL only (for now)
+├── docker-compose.yaml             # PostgreSQL only (for now)
 ├── .env                            # real values, NOT committed (.gitignore has it)
 ├── .env.example                    # same keys, fake values, committed
 ├── requirements.txt
@@ -204,7 +229,7 @@ Each step ends with a **✅ Checkpoint**. Don't move on until it passes.
 - ✅ `python --version` and `docker --version` both work.
 
 ### Step 1: Virtual environment and dependencies
-1. `cd notification-sys`, then create and activate a venv (`python -m venv .venv`, then `.venv\Scripts\Activate.ps1`).
+1. `cd notification-sys`, then create and activate a conda env (`conda create -n agentic-ai python=3.12`, then `conda activate agentic-ai`). A plain `python -m venv .venv` works too.
 2. Add these to `requirements.txt` next to what's already there:
    - `sqlalchemy` (2.x)
    - `alembic`
@@ -213,7 +238,7 @@ Each step ends with a **✅ Checkpoint**. Don't move on until it passes.
 - ✅ `python -c "import sqlalchemy, alembic, psycopg; print(sqlalchemy.__version__)"` prints 2.x.
 
 ### Step 2: Run PostgreSQL with Docker
-1. Write `docker-compose.yml` with one `postgres` service (image `postgres:16` or newer). It needs:
+1. Write `docker-compose.yaml` with one `postgres` service (image `postgres:16` or newer). It needs:
    - env vars `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`
    - port `5432:5432` (use `5433:5432` if 5432 is already taken on your machine)
    - a **named volume** for `/var/lib/postgresql/data`, so data survives restarts
@@ -240,7 +265,7 @@ Each step ends with a **✅ Checkpoint**. Don't move on until it passes.
 ### Step 5: ORM model (`app/models/notification.py`)
 1. Write the `Notification(Base)` class, `__tablename__ = "notifications"`, using SQLAlchemy 2.0 style: `Mapped[...]` and `mapped_column(...)`.
 2. Follow the columns in [section 3](#3-the-notifications-table-v1). For timestamps use `DateTime(timezone=True)` with `server_default=func.now()`. For `updated_at` also add `onupdate=func.now()`.
-3. Import the model where Alembic will see it. For example, import it at the bottom of `app/db/base.py`, or in `app/models/__init__.py`, and have `env.py` import that.
+3. Import the model in `app/models/__init__.py`. `alembic/env.py` runs `import app.models`, which registers every model on `Base.metadata`. Don't import models in `app/db/base.py`, because that creates a circular import.
 - ✅ `python -c "from app.db.base import Base; print(Base.metadata.tables.keys())"` shows `notifications`.
 
 ### Step 6: Set up Alembic
@@ -333,4 +358,4 @@ This is why you use Alembic. Change the table **without losing data**:
 4. Background processing: FastAPI `BackgroundTasks`, then a real queue (Redis/RabbitMQ + worker) that moves `pending` → `sent`/`failed`.
 5. Retries + an `attempts` column, with an Alembic migration to add it.
 6. Async SQLAlchemy (`create_async_engine`, `AsyncSession`), once you're comfortable with the sync version.
-7. Dockerfile for the app + add it to `docker-compose.yml`, with `alembic upgrade head` run on startup.
+7. Dockerfile for the app + add it to `docker-compose.yaml`, with `alembic upgrade head` run on startup.
