@@ -16,5 +16,25 @@ services:
       timeout: 3s
       retries: 5
 
+  rabbitmq:
+    image: rabbitmq:4-management
+    container_name: notif-rabbitmq
+    hostname: notif-rabbitmq        # RabbitMQ stores data per node name, so keep it fixed
+    environment:
+      RABBITMQ_DEFAULT_USER: notif_user
+      RABBITMQ_DEFAULT_PASS: notif_pass
+    ports:
+      - "5672:5672"                 # AMQP: the app and the worker connect here
+      - "15672:15672"               # management UI: http://localhost:15672
+    volumes:
+      - rabbitmq-data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
 volumes:
   pgdata:
+  rabbitmq-data:

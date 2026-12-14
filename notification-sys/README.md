@@ -1,181 +1,493 @@
 # notification-sys
 
-A notification service built with **FastAPI**, **PostgreSQL**, **SQLAlchemy 2.0 (ORM)** and **Alembic** (migrations).
+A small notification service. A client asks it to send a notification (email, SMS or push), the service saves the request, puts it in a queue, and a separate **worker** picks it up and sends it.
 
-**Phase 1 goal:** one endpoint, `POST /api/v1/notifications`. It validates the request, saves a row in the `notifications` table and returns the saved notification to the client with `201 Created`.
+Built with **FastAPI**, **PostgreSQL**, **SQLAlchemy 2.0**, **Alembic** and **RabbitMQ**.
 
-This README describes the design and the steps used to build it.
+> **Senders are simulated.** Email, SMS and push senders only write a log line. No real email or SMS is sent. The point is the flow around them.
+
+## Contents
+
+- [The idea in one minute](#the-idea-in-one-minute)
+- [Quick start](#quick-start)
+- [The big picture](#the-big-picture)
+- [The journey of one notification](#the-journey-of-one-notification)
+- [Notification statuses](#notification-statuses)
+- [Why messages don't get lost](#why-messages-dont-get-lost)
+- [What happens when something fails](#what-happens-when-something-fails)
+- [How to trace a notification](#how-to-trace-a-notification)
+- [Project structure](#project-structure)
+- [The notifications table](#the-notifications-table)
+- [API reference](#api-reference)
+- [Configuration](#configuration)
+- [Database migrations](#database-migrations)
+- [Troubleshooting](#troubleshooting)
+- [Roadmap](#roadmap)
+
+---
+
+## The idea in one minute
+
+Think of a restaurant:
+
+| Restaurant | This project |
+|---|---|
+| The **waiter** takes your order, writes it in the order book, pins a ticket on the kitchen rail, and tells you "your order is in". | The **API** receives the request, saves it in **PostgreSQL**, puts a message in **RabbitMQ**, and answers `201`. |
+| The **ticket rail** holds tickets until a cook is free. Tickets wait there even if every cook is busy. | The **RabbitMQ queue** holds messages until a worker is free. |
+| The **cook** takes one ticket, cooks, marks it done in the order book, then throws the ticket away. | The **worker** takes one message, sends the notification, sets the status to `sent`, then **acknowledges** the message so RabbitMQ deletes it. |
+
+Why split the work like this? The client doesn't wait for the slow part (sending). The API answers in milliseconds even if sending takes seconds, and if the worker is down, messages simply wait in the queue until it comes back.
+
+---
 
 ## Quick start
 
-Run from `notification-sys/`:
+You need Docker Desktop and a Python environment (conda) with the packages from `requirements.txt`. All commands run from the `notification-sys/` folder.
 
-```powershell
-conda activate agentic-ai
-```
-```powershell
+**1. One-time setup**
+
+```bash
+conda activate notif                 # your conda env
 pip install -r requirements.txt
+cp .env.example .env                 # then put real values in .env (they must match docker-compose.yaml)
 ```
-```powershell
-Copy-Item .env.example .env   # then fill in real values (they must match docker-compose.yaml)
-```
-```powershell
+
+**2. Start PostgreSQL and RabbitMQ**
+
+```bash
 docker compose up -d
+docker compose ps                    # both should say "healthy"
 ```
-```powershell
+
+**3. Create the tables**
+
+```bash
 alembic upgrade head
 ```
-```powershell
+
+**4. Terminal 1: start the API**
+
+```bash
 uvicorn app.main:app --reload
 ```
 
-Open http://localhost:8000/docs to try the endpoint.
+**5. Terminal 2: start the worker** (activate the same conda env first)
 
----
-
-## 1. Architecture
-
-### 1.1 Layers
-
-Each layer talks only to the layer directly below it:
-
-```
- Client (curl / Postman)
-        │  HTTP JSON
-        ▼
-┌──────────────────────────┐
-│  API layer  (router)     │  app/api/v1/routes/notifications.py
-│  - HTTP: path, status    │  - receives NotificationCreate (Pydantic)
-│  - gets a DB session     │  - returns NotificationRead (Pydantic)
-└────────────┬─────────────┘
-             │ calls
-             ▼
-┌──────────────────────────┐
-│  Service layer           │  app/services/notification_service.py
-│  - business rules        │  - "a new notification starts as PENDING"
-│  - no HTTP, no SQL       │  - later: send email/SMS, retries, queue
-└────────────┬─────────────┘
-             │ calls
-             ▼
-┌──────────────────────────┐
-│  Repository layer        │  app/repositories/notification_repository.py
-│  - only DB access        │  - add / commit / refresh / get by id
-└────────────┬─────────────┘
-             │ uses
-             ▼
-┌──────────────────────────┐
-│  Database module         │  app/db/  (engine, session, Base)
-│  + ORM models            │  app/models/notification.py
-└────────────┬─────────────┘
-             │ SQL (psycopg driver)
-             ▼
-      PostgreSQL  ◄──── Alembic migrations create/alter the tables
+```bash
+python -m app.workers.notification_worker
 ```
 
-**Why the layers:**
+**6. Send a notification**
 
-| Layer | Knows about | Does NOT know about |
+```bash
+curl -X POST http://localhost:8000/api/v1/notifications \
+  -H "Content-Type: application/json" \
+  -d '{"recipient":"user@example.com","channel":"email","title":"Welcome","body":"Thanks for signing up!"}'
+```
+
+You get `201` back, and the worker terminal prints `[EMAIL] to=user@example.com ...` then `Notification ... sent`.
+
+| Tool | Address | Login |
 |---|---|---|
-| Router | HTTP, Pydantic schemas, service | SQL, ORM queries |
-| Service | Business rules, repository | HTTP status codes, `Request` |
-| Repository | SQLAlchemy session and models | HTTP, business rules |
-| Models | Table structure | Everything else |
-| Schemas | Shape of API input/output | Database |
+| API docs (Swagger) | http://localhost:8000/docs | none |
+| RabbitMQ UI | http://localhost:15672 | `notif_user` / `notif_pass` |
+| PostgreSQL (DBeaver, psql) | `localhost:5432`, database `notifications` | `notif_user` / `notif_pass` |
 
-So you can swap one layer without touching the others. For example, adding "send the email" later only changes the service.
-
-### 1.2 Schemas vs models
-
-These two are easy to mix up:
-
-- **Model** (`app/models/notification.py`) is a **SQLAlchemy** class that maps to a **database table**. Alembic reads it.
-- **Schema** (`app/schemas/notification.py`) is a **Pydantic** class that describes the **JSON** going in and out of the API. FastAPI reads it.
-
-The request flows `JSON → Schema → Service → Model → DB`, and the response flows back `DB → Model → Schema → JSON`.
-
-### 1.3 Who owns the database
-
-- **Alembic owns the schema.** Tables are created and changed only through migrations, never with `Base.metadata.create_all()`.
-- **SQLAlchemy owns the data.** The app reads and writes rows through the ORM.
-- `Base.metadata` connects them: your models register on it, and Alembic compares it with the real database to autogenerate migrations.
+> The API and the worker must run in the **same** Python environment. If one terminal is WSL and the other is Windows PowerShell, they use different Pythons, and you'll get `No module named 'pika'`.
 
 ---
 
-## 2. Folder structure (target for phase 1)
+## The big picture
+
+Two programs share the same code but run as separate processes:
+
+```mermaid
+flowchart LR
+    Client([Client<br/>Postman / curl])
+
+    subgraph API["API process (uvicorn)"]
+        Router[Router] --> Service[Service]
+        Service --> Repo1[Repository]
+        Service --> Publisher[Publisher]
+    end
+
+    subgraph Worker["Worker process (python -m app.workers...)"]
+        Consumer[on_message] --> Process[process_message]
+        Process --> Repo2[Repository]
+        Process --> Senders[Senders<br/>email / sms / push]
+    end
+
+    DB[(PostgreSQL<br/>notifications table)]
+    MQ[[RabbitMQ<br/>queue: notifications]]
+
+    Client -- "1. POST JSON" --> Router
+    Repo1 -- "2. INSERT" --> DB
+    Publisher -- "3. publish id" --> MQ
+    Router -- "4. 201 JSON" --> Client
+    MQ -- "5. deliver" --> Consumer
+    Repo2 -- "6. read row, UPDATE status" --> DB
+    Consumer -- "7. ack" --> MQ
+```
+
+Three rules hold the design together:
+
+1. **The database is the source of truth.** The message in the queue carries only the notification `id` and `channel`. The worker always reads the full, current row from the database.
+2. **The API never sends anything.** It saves and queues. Sending belongs to the worker.
+3. **Each layer only talks to the layer below it.** The router doesn't know RabbitMQ exists. The service doesn't know about HTTP or pika. The worker doesn't know which email provider is behind a sender.
+
+---
+
+## The journey of one notification
+
+### Part 1: the API receives the request
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Client
+    participant F as FastAPI
+    participant R as Router
+    participant S as Service
+    participant DB as PostgreSQL
+    participant P as Publisher
+    participant MQ as RabbitMQ
+
+    C->>F: POST /api/v1/notifications (JSON)
+    F->>F: Validate body with NotificationCreate
+    Note over F: Invalid body: 422 returned here,<br/>nothing is saved
+    F->>R: create_notification(payload, db)
+    R->>S: create_notification(payload)
+    S->>DB: INSERT row, status = pending, COMMIT
+    DB-->>S: row with id and created_at
+    S->>P: publish(id, channel)
+    P->>MQ: basic_publish (persistent message)
+    MQ-->>P: confirm: stored
+    S->>DB: UPDATE status = queued WHERE status = pending
+    S-->>R: Notification (fresh from DB)
+    R-->>C: 201 Created, JSON with id and status
+```
+
+Step by step, with the code that does it:
+
+| # | What happens | Where |
+|---|---|---|
+| 1 | The client sends JSON. | Postman / curl |
+| 2 | FastAPI checks the JSON against `NotificationCreate`: required fields, lengths, and `channel` must be `email`, `sms` or `push`. If anything is wrong it answers **422** and none of our code runs. | [schemas/notification.py](app/schemas/notification.py) |
+| 3 | FastAPI calls `get_db()`, which opens a database session for this request. | [db/session.py](app/db/session.py) `get_db` |
+| 4 | The route function runs. It only hands the work to the service. | [routes/notifications.py](app/api/v1/routes/notifications.py) `create_notification` |
+| 5 | The service builds a `Notification` with `status = pending` and the repository saves it (INSERT + COMMIT). PostgreSQL fills `created_at`. | [notification_service.py](app/services/notification_service.py) `create_notification` → [notification_repository.py](app/repositories/notification_repository.py) `create` |
+| 6 | The service creates a small message, `{"notification_id": "...", "channel": "email"}`, and asks the publisher to send it. | [notification_service.py](app/services/notification_service.py) `_enqueue` |
+| 7 | The publisher opens a RabbitMQ connection, makes sure the queue exists, publishes the message as **persistent** (kept on disk), and waits for RabbitMQ to **confirm** it was stored. | [messaging/publisher.py](app/messaging/publisher.py) `publish` |
+| 8 | The service sets `status = queued`, but **only if it is still `pending`** (see [race condition](#the-race-condition-queued-vs-sent)). | [notification_repository.py](app/repositories/notification_repository.py) `update_status` |
+| 9 | FastAPI turns the model into `NotificationRead` JSON and answers **201**. The session from step 3 is closed. | [routes/notifications.py](app/api/v1/routes/notifications.py) |
+
+If step 7 fails (RabbitMQ is down), the service logs the error and skips step 8. The client still gets **201** with `status: "pending"`, because the notification **is** saved. See [What happens when something fails](#what-happens-when-something-fails).
+
+### Part 2: the message waits in the queue
+
+The message now sits in the RabbitMQ queue called `notifications`. In the RabbitMQ UI (**Queues and Streams → notifications**) it counts as **Ready**.
+
+- The queue is **durable** (`D` in the UI), so it survives a RabbitMQ restart.
+- The message is **persistent**, so it survives a restart too.
+- If no worker is running, messages just pile up here. Nothing is lost; they're processed when a worker starts.
+
+All channels (email, SMS, push) share this one queue. The worker reads `channel` to pick a sender.
+
+### Part 3: the worker sends it
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant MQ as RabbitMQ
+    participant W as Worker (on_message)
+    participant PM as process_message
+    participant DB as PostgreSQL
+    participant SD as Sender
+
+    MQ->>W: deliver message (now counted as Unacked)
+    W->>W: Parse JSON into NotificationMessage
+    Note over W: Bad JSON: reject, message dropped
+    W->>PM: process_message(message)
+    PM->>DB: SELECT row by id
+    Note over PM: Not found, or already sent:<br/>skip and go to ack
+    PM->>SD: get_sender(channel).send(notification)
+    SD-->>PM: done (log line)
+    PM->>DB: UPDATE status = sent, COMMIT
+    PM-->>W: return
+    W->>MQ: basic_ack
+    Note over MQ: Message deleted from the queue
+```
+
+| # | What happens | Where |
+|---|---|---|
+| 1 | RabbitMQ delivers one message to the worker. In the UI it moves from **Ready** to **Unacked**. The worker gets only one at a time (`prefetch_count=1`). | [notification_worker.py](app/workers/notification_worker.py) `main` |
+| 2 | `on_message` parses the body into `NotificationMessage`. Broken JSON is **rejected** and dropped, because retrying would never fix it. | `on_message` |
+| 3 | `process_message` opens its own DB session and loads the row by id. | `process_message` |
+| 4 | If the row is missing, or its status is already `sent` (a duplicate delivery), it stops here and the message is acknowledged. | `process_message` |
+| 5 | The registry returns the sender for the channel, and the sender "sends" (writes a log line). | [senders/registry.py](app/senders/registry.py) `get_sender`, [senders/](app/senders/) |
+| 6 | The status becomes `sent`. If the sender raised an error, it becomes `failed` instead. | [notification_repository.py](app/repositories/notification_repository.py) `update_status` |
+| 7 | Only now does the worker **acknowledge** the message, and RabbitMQ deletes it. | `on_message` → `basic_ack` |
+
+### The whole journey in the logs
+
+What you see in the two terminals for one email notification:
+
+```text
+# Terminal 1 (API)
+INFO app.messaging.publisher: Published notification 7f7e...9ebe (email) to queue notifications
+INFO:     127.0.0.1:54321 - "POST /api/v1/notifications HTTP/1.1" 201 Created
+
+# Terminal 2 (worker)
+INFO app.senders.email_sender: [EMAIL] to=user@example.com subject='Welcome' body='Thanks for signing up!' (id=7f7e...9ebe)
+INFO __main__: Notification 7f7e...9ebe sent
+```
+
+The same id appears in every line. That's what lets you [trace a notification](#how-to-trace-a-notification).
+
+---
+
+## Notification statuses
+
+```mermaid
+stateDiagram-v2
+    [*] --> pending: API saved the row
+    pending --> queued: published to RabbitMQ
+    pending --> pending: publish failed, stays pending
+    queued --> sent: worker sent it
+    queued --> failed: sender raised an error
+    pending --> sent: worker was faster than the API
+    sent --> [*]
+    failed --> [*]
+```
+
+| Status | Meaning | Who sets it |
+|---|---|---|
+| `pending` | Saved in the database, not in the queue (yet). | API, when the row is created |
+| `queued` | In RabbitMQ, waiting for the worker. | API, after RabbitMQ confirms the publish |
+| `sent` | The worker sent it. | Worker |
+| `failed` | The worker tried and the sender raised an error. | Worker |
+
+The values live in one place, [core/enums.py](app/core/enums.py) (`NotificationStatus`). The column is a plain `VARCHAR`, so adding a status needs no migration.
+
+### The race condition: queued vs sent
+
+The worker can be faster than the API:
+
+```text
+API:     publish ✓ ──────────────────────────────► UPDATE status = 'queued'
+Worker:            receive ─► send ─► 'sent' ─────┘   (would overwrite 'sent'!)
+```
+
+That's why the API's update is conditional: `UPDATE ... SET status = 'queued' WHERE id = ... AND status = 'pending'`. If the worker already wrote `sent`, the update changes nothing, and the API returns the real status. So the `201` response usually says `queued`, but can say `sent`.
+
+---
+
+## Why messages don't get lost
+
+Two confirmations protect each message, one on each side of RabbitMQ:
+
+```text
+API ──publish──► RabbitMQ           ◄── publisher confirm: "I stored it"
+                 RabbitMQ ──► Worker ◄── consumer ack:     "I finished it, delete it"
+```
+
+| | Publisher confirm | Consumer ack |
+|---|---|---|
+| Who sends it | RabbitMQ → API | Worker → RabbitMQ |
+| Code | `channel.confirm_delivery()` in [publisher.py](app/messaging/publisher.py) | `channel.basic_ack(...)` in [notification_worker.py](app/workers/notification_worker.py) |
+| Protects against | The API thinking a message was queued when it wasn't | Losing a message if the worker crashes mid-work |
+
+**The ack is sent last**, after the database COMMIT. The worker uses `auto_ack=False`, so RabbitMQ keeps the message until it hears back:
+
+| If the worker crashes… | Result |
+|---|---|
+| before the ack (while sending) | RabbitMQ redelivers the message to the next worker. Nothing is lost. |
+| after the COMMIT but before the ack | The message is redelivered, the worker sees `sent`, and skips it. Nothing is sent twice. |
+
+The worker can answer a message in three ways:
+
+| Answer | Meaning | When |
+|---|---|---|
+| `basic_ack` | "Done, delete it." | Work finished, as `sent` or `failed` |
+| `basic_nack(requeue=True)` | "Couldn't do it, put it back." | Temporary error, like the database being down |
+| `basic_reject(requeue=False)` | "This is broken, drop it." | The message isn't valid JSON |
+
+---
+
+## What happens when something fails
+
+| Situation | What the client gets | Status in DB | Message | Where to look |
+|---|---|---|---|---|
+| Invalid JSON body (missing field, `channel: "fax"`) | `422` | no row | none | Response body says which field |
+| PostgreSQL down | `500` (and the API won't start) | none | none | API terminal |
+| RabbitMQ down | `201` | `pending` | not created | API log: `saved but not queued; it stays pending` |
+| Worker not running | `201` | `queued` | waits as **Ready** | RabbitMQ UI: Ready count grows |
+| Sender raises an error | `201` | `failed` | acked, deleted | Worker log: `Sending notification ... failed` |
+| Database down while the worker runs | `201` | stays `queued` | put back (nack), retried every ~1 s | Worker log: `requeueing` |
+| Worker crashes mid-message | `201` | stays `queued` | redelivered when a worker connects | RabbitMQ UI: Unacked goes back to Ready |
+
+**Known gap:** a notification left `pending` (RabbitMQ was down) or `failed` is never retried automatically yet. See the [roadmap](#roadmap).
+
+---
+
+## How to trace a notification
+
+Follow one notification through every step using its `id`.
+
+**1. Get the id.** It's in the `201` response:
+
+```json
+{ "id": "7f7eb02a-ba36-4a70-9f47-5ddbd6da9ebe", "status": "queued", ... }
+```
+
+**2. API terminal.** Look for the publish line with that id:
+
+```text
+INFO app.messaging.publisher: Published notification 7f7eb02a-... (email) to queue notifications
+```
+
+No line, but `saved but not queued` instead? Publishing failed, and the status stays `pending`.
+
+**3. RabbitMQ UI.** http://localhost:15672 → **Queues and Streams** → `notifications`:
+
+| Column | What it tells you |
+|---|---|
+| **Ready** | Messages waiting for a worker. Grows while no worker runs. |
+| **Unacked** | Messages a worker has taken but not finished. |
+| **Consumers** (open the queue) | Number of workers connected. `0` means no worker is running. |
+
+To peek at a waiting message without removing it: open the queue → **Get messages** → set **Ack mode** to *Nack message requeue true* → **Get Message(s)**. You'll see the payload `{"notification_id": "...", "channel": "..."}`.
+
+Every message's `message_id` property is the notification id, so you can match it.
+
+**4. Worker terminal.** Look for the id:
+
+```text
+INFO app.senders.email_sender: [EMAIL] to=... (id=7f7eb02a-...)
+INFO __main__: Notification 7f7eb02a-... sent
+```
+
+**5. Database.** The final state:
+
+```sql
+select id, channel, status, created_at, updated_at
+from notifications
+where id = '7f7eb02a-ba36-4a70-9f47-5ddbd6da9ebe';
+```
+
+`updated_at` changes every time the status changes, so `updated_at - created_at` is roughly how long the whole journey took.
+
+Useful overview queries:
+
+```sql
+-- how many notifications in each status
+select status, count(*) from notifications group by status;
+
+-- stuck ones: saved but never queued
+select id, channel, created_at from notifications where status = 'pending' order by created_at;
+```
+
+**Want to see every SQL statement?** Set `SQL_ECHO=true` in `.env` and restart the API and worker. Turn it off again afterwards; it's very noisy.
+
+**Want to watch Unacked?** Temporarily add `time.sleep(15)` at the start of `process_message`, send a message, and watch **Unacked = 1** in the UI for 15 seconds. Press `Ctrl+C` on the worker during the sleep, and the message goes back to **Ready**: proof it wasn't lost. Remove the sleep afterwards.
+
+---
+
+## Project structure
 
 ```
 notification-sys/
 ├── app/
-│   ├── __init__.py
-│   ├── main.py                     # creates FastAPI app, includes routers
+│   ├── main.py                       # creates the FastAPI app, registers routes, checks the DB on startup
+│   ├── api/v1/
+│   │   ├── router.py                 # collects every v1 route (add new route files here)
+│   │   └── routes/
+│   │       ├── health.py             # GET  /api/v1/health
+│   │       └── notifications.py      # POST /api/v1/notifications
 │   ├── core/
-│   │   ├── __init__.py
-│   │   └── config.py               # Settings (pydantic-settings) reads .env
+│   │   ├── config.py                 # settings, read from .env
+│   │   ├── enums.py                  # NotificationChannel, NotificationStatus (shared by every layer)
+│   │   └── logging.py                # log format, used by the API and the worker
 │   ├── db/
-│   │   ├── __init__.py
-│   │   ├── base.py                 # DeclarativeBase only (no model imports here)
-│   │   └── session.py              # engine, SessionLocal, get_db() dependency
+│   │   ├── base.py                   # SQLAlchemy Base (models inherit from it)
+│   │   └── session.py                # engine (connection pool), SessionLocal, get_db()
 │   ├── models/
-│   │   ├── __init__.py
-│   │   └── notification.py         # Notification ORM model
+│   │   └── notification.py           # the notifications table as a Python class
 │   ├── schemas/
-│   │   ├── __init__.py
-│   │   └── notification.py         # NotificationCreate, NotificationRead
+│   │   └── notification.py           # JSON in (NotificationCreate) and out (NotificationRead)
 │   ├── repositories/
-│   │   ├── __init__.py
-│   │   └── notification_repository.py
+│   │   └── notification_repository.py  # every SQL query: create, get_by_id, update_status
 │   ├── services/
-│   │   ├── __init__.py
-│   │   └── notification_service.py
-│   └── api/
-│       ├── __init__.py
-│       └── v1/
-│           ├── __init__.py
-│           ├── router.py           # collects all v1 routers
-│           └── routes/
-│               ├── __init__.py
-│               └── notifications.py
-├── alembic/                        # created by `alembic init alembic`
-│   ├── env.py                      # you edit this: URL + target_metadata
-│   ├── script.py.mako
-│   └── versions/                   # migration files live here
-├── alembic.ini
-├── docker-compose.yaml             # PostgreSQL only (for now)
-├── .env                            # real values, NOT committed (.gitignore has it)
-├── .env.example                    # same keys, fake values, committed
-├── requirements.txt
-└── README.md
+│   │   └── notification_service.py   # business rules: save → publish → mark queued
+│   ├── messaging/
+│   │   ├── connection.py             # connect to RabbitMQ, declare the durable queue
+│   │   ├── messages.py               # NotificationMessage: the API ↔ worker contract
+│   │   └── publisher.py              # publish a persistent message with confirms
+│   ├── senders/
+│   │   ├── base.py                   # Sender interface + errors
+│   │   ├── email_sender.py           # logs only (simulated)
+│   │   ├── sms_sender.py             # logs only (simulated)
+│   │   ├── push_sender.py            # logs only (simulated)
+│   │   └── registry.py               # channel → sender
+│   └── workers/
+│       └── notification_worker.py    # consume → send → update status → ack
+├── alembic/                          # database migrations
+│   ├── env.py                        # reads DATABASE_URL and the models
+│   └── versions/                     # one file per migration
+├── docs/
+│   └── phase-1-build-guide.md        # how phase 1 was built, step by step
+├── docker-compose.yaml               # PostgreSQL + RabbitMQ
+├── .env.example                      # settings template (copy to .env)
+└── requirements.txt
 ```
+
+### Who knows what
+
+| Layer | Knows about | Doesn't know about |
+|---|---|---|
+| Router | HTTP, schemas, the service | SQL, RabbitMQ |
+| Service | Business rules, repository, publisher | HTTP, pika |
+| Repository | SQLAlchemy session and models | HTTP, business rules, RabbitMQ |
+| Publisher | pika, the message contract | The database, HTTP |
+| Worker | pika, repository, senders | HTTP, which provider is behind a sender |
+| Senders | How to deliver one channel | RabbitMQ, where the notification came from |
+
+**Where does a change go?**
+
+| You want to… | Edit |
+|---|---|
+| Add a field to the request or response | `schemas/` |
+| Add a column | `models/`, then a migration (see [Database migrations](#database-migrations)) |
+| Add a query | `repositories/` |
+| Add a business rule | `services/` |
+| Add an endpoint | a file in `api/v1/routes/` + one line in `api/v1/router.py` |
+| Add a channel or a real provider | a file in `senders/` + one line in `senders/registry.py` |
+| Add a setting | `core/config.py` + `.env` + `.env.example` |
 
 ---
 
-## 3. The `notifications` table (v1)
+## The notifications table
 
-| Column | Type | Rules | Why |
-|---|---|---|---|
-| `id` | `UUID` | primary key, generated by the app (`uuid4`) | safe to expose in URLs, can't be guessed |
-| `recipient` | `VARCHAR(255)` | not null | email / phone / device token |
-| `channel` | `VARCHAR(20)` | not null | `email`, `sms`, `push` |
-| `title` | `VARCHAR(200)` | not null | subject / headline |
-| `body` | `TEXT` | not null | message content |
-| `status` | `VARCHAR(20)` | not null, default `pending` | `pending` → later `sent` / `failed` |
-| `created_at` | `TIMESTAMPTZ` | not null, server default `now()` | set by PostgreSQL |
-| `updated_at` | `TIMESTAMPTZ` | not null, server default `now()`, updated on change | |
+| Column | Type | Notes |
+|---|---|---|
+| `id` | `UUID` | primary key, generated by the app |
+| `recipient` | `VARCHAR(255)` | email address, phone number or device token |
+| `channel` | `VARCHAR(20)` | `email`, `sms`, `push` |
+| `title` | `VARCHAR(200)` | subject / headline |
+| `body` | `TEXT` | message content |
+| `status` | `VARCHAR(20)` | `pending`, `queued`, `sent`, `failed`. Default `pending`. Indexed. |
+| `created_at` | `TIMESTAMPTZ` | set by PostgreSQL on insert |
+| `updated_at` | `TIMESTAMPTZ` | set by PostgreSQL, updated on every change |
 
-Add an index on `status`, because later a worker will query "all pending notifications".
-
-> **Tip:** Store `channel` and `status` as `VARCHAR`, and enforce the allowed values in Python with a `str` Enum in the schema. Native PostgreSQL `ENUM` types are harder to change with Alembic (adding a value needs special handling). You can switch later if you want to learn that.
+`channel` and `status` are stored as `VARCHAR`, not native PostgreSQL `ENUM`s, because enums are hard to change with migrations. Python enforces the allowed values.
 
 ---
 
-## 4. The endpoint contract
+## API reference
 
-**Request**
+### `POST /api/v1/notifications`
 
-```
-POST /api/v1/notifications
-Content-Type: application/json
-
+```json
 {
   "recipient": "user@example.com",
   "channel": "email",
@@ -184,178 +496,108 @@ Content-Type: application/json
 }
 ```
 
-**Response `201 Created`**
+| Field | Rules |
+|---|---|
+| `recipient` | required, 1–255 characters |
+| `channel` | required, one of `email`, `sms`, `push` |
+| `title` | required, 1–200 characters |
+| `body` | required, at least 1 character |
+
+**`201 Created`**
 
 ```json
 {
-  "id": "6f1c2c1e-...",
+  "id": "7f7eb02a-ba36-4a70-9f47-5ddbd6da9ebe",
   "recipient": "user@example.com",
   "channel": "email",
   "title": "Welcome",
   "body": "Thanks for signing up!",
-  "status": "pending",
-  "created_at": "2026-12-12T16:30:00Z"
+  "status": "queued",
+  "created_at": "2026-12-14T15:00:00Z"
 }
 ```
 
-**Errors**
+`status` is usually `queued`, `pending` if RabbitMQ was down, or occasionally already `sent`.
 
-- `422` when validation fails (missing field, wrong channel). FastAPI does this for free from the schema.
-- `500` when the database is down. Add a global handler later.
+**`422 Unprocessable Entity`**: the body failed validation. The response lists the fields.
 
----
+### `GET /api/v1/health`
 
-## 5. Request lifecycle (what happens on each call)
-
-1. Uvicorn receives the HTTP request and hands it to FastAPI.
-2. FastAPI matches `POST /api/v1/notifications` to your route function.
-3. FastAPI **validates the body** against `NotificationCreate`. If it's invalid, it returns 422 and your code never runs.
-4. FastAPI calls the **`get_db()` dependency**, which opens a SQLAlchemy `Session` from `SessionLocal`.
-5. The route calls `notification_service.create_notification(db, payload)`.
-6. The service applies the rules (status = pending) and builds a `Notification` **model** object.
-7. The service calls the repository, which runs `session.add()`, `session.commit()` and `session.refresh()`, so PostgreSQL fills `created_at`.
-8. The model goes back up. FastAPI converts it to `NotificationRead` (`response_model`, with `from_attributes=True`).
-9. FastAPI returns JSON with status `201`.
-10. `get_db()`'s `finally` block **closes the session**, so the connection goes back to the pool.
+Answers `{"status": "ok", "app": "notification-sys"}` when the API process is up. It doesn't check PostgreSQL or RabbitMQ.
 
 ---
 
-## 6. Step-by-step plan
+## Configuration
 
-Each step ends with a **✅ Checkpoint**. Don't move on until it passes.
+All settings come from `.env` (see [core/config.py](app/core/config.py)). Copy `.env.example` to start.
 
-### Step 0: Prerequisites
-- Python 3.11+ and Docker Desktop.
-- ✅ `python --version` and `docker --version` both work.
+| Variable | Required | Default | Meaning |
+|---|---|---|---|
+| `DATABASE_URL` | yes | | `postgresql+psycopg://user:pass@localhost:5432/notifications` |
+| `RABBITMQ_URL` | yes | | `amqp://user:pass@localhost:5672/` (5672, not the UI port 15672) |
+| `RABBITMQ_QUEUE` | no | `notifications` | queue used by the publisher and the worker |
+| `APP_NAME` | no | `notification-sys` | shown in `/docs` and `/health` |
+| `DEBUG` | no | `false` | |
+| `SQL_ECHO` | no | `false` | `true` logs every SQL statement |
 
-### Step 1: Virtual environment and dependencies
-1. `cd notification-sys`, then create and activate a conda env (`conda create -n agentic-ai python=3.12`, then `conda activate agentic-ai`). A plain `python -m venv .venv` works too.
-2. Add these to `requirements.txt` next to what's already there:
-   - `sqlalchemy` (2.x)
-   - `alembic`
-   - `psycopg[binary]` (PostgreSQL driver v3. URL scheme: `postgresql+psycopg://`)
-3. `pip install -r requirements.txt`, then pin the versions you got (`pip freeze`).
-- ✅ `python -c "import sqlalchemy, alembic, psycopg; print(sqlalchemy.__version__)"` prints 2.x.
+The user names and passwords must match `docker-compose.yaml`. Those values are for local development only.
 
-### Step 2: Run PostgreSQL with Docker
-1. Write `docker-compose.yaml` with one `postgres` service (image `postgres:16` or newer). It needs:
-   - env vars `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`
-   - port `5432:5432` (use `5433:5432` if 5432 is already taken on your machine)
-   - a **named volume** for `/var/lib/postgresql/data`, so data survives restarts
-   - a `healthcheck` using `pg_isready`
-2. `docker compose up -d`
-- ✅ `docker compose exec postgres psql -U <user> -d <db> -c "select 1;"` returns `1`.
+---
 
-### Step 3: Configuration (`app/core/config.py`)
-1. Create `.env` with `DATABASE_URL=postgresql+psycopg://user:pass@localhost:5432/notifications`, plus `APP_NAME` and `DEBUG` if you want them.
-2. Copy it to `.env.example` with fake values.
-3. In `config.py`, create a `Settings(BaseSettings)` class that reads `.env` (`model_config = SettingsConfigDict(env_file=".env")`) and expose **one** instance, `settings`.
-- ✅ `python -c "from app.core.config import settings; print(settings.DATABASE_URL)"` prints your URL.
+## Database migrations
 
-### Step 4: Database module (`app/db/`)
-1. `base.py`: define `class Base(DeclarativeBase)`. Every model inherits from it.
-2. `session.py`:
-   - `engine = create_engine(settings.DATABASE_URL, pool_pre_ping=True)`
-   - `SessionLocal = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)`
-   - `get_db()`: a **generator** that yields a session and closes it in `finally`. This is the FastAPI dependency.
-- ✅ In a Python shell, open a session and run `session.execute(text("select 1"))`. It works.
+Alembic owns the table structure. Never create or change tables by hand (not in DBeaver, not with `create_all()`).
 
-> Learn here: what an **engine** is (connection pool + dialect), what a **session** is (a unit of work), and why each request gets its own session.
-
-### Step 5: ORM model (`app/models/notification.py`)
-1. Write the `Notification(Base)` class, `__tablename__ = "notifications"`, using SQLAlchemy 2.0 style: `Mapped[...]` and `mapped_column(...)`.
-2. Follow the columns in [section 3](#3-the-notifications-table-v1). For timestamps use `DateTime(timezone=True)` with `server_default=func.now()`. For `updated_at` also add `onupdate=func.now()`.
-3. Import the model in `app/models/__init__.py`. `alembic/env.py` runs `import app.models`, which registers every model on `Base.metadata`. Don't import models in `app/db/base.py`, because that creates a circular import.
-- ✅ `python -c "from app.db.base import Base; print(Base.metadata.tables.keys())"` shows `notifications`.
-
-### Step 6: Set up Alembic
-1. From inside `notification-sys/`, run `alembic init alembic`.
-2. Edit `alembic/env.py`:
-   - import `settings`, and set the URL from it: `config.set_main_option("sqlalchemy.url", settings.DATABASE_URL)`. Don't hard-code the password in `alembic.ini`.
-   - import `Base` **and make sure the models get imported**, then set `target_metadata = Base.metadata`.
-   - optional: `compare_type=True` in `context.configure(...)`, so Alembic notices column type changes.
-3. Optional: in `alembic.ini`, set `file_template` so migration files are named with a date and are easier to read.
-- ✅ `alembic current` runs with no error (it shows nothing yet).
-
-### Step 7: First migration
-1. `alembic revision --autogenerate -m "create notifications table"`
-2. **Open the generated file in `alembic/versions/` and read it.** Check `upgrade()` (create_table + index) and `downgrade()` (drop). Autogenerate isn't perfect, so always review.
-3. `alembic upgrade head`
-- ✅ In psql, `\dt` shows `notifications` **and** `alembic_version`, and `\d notifications` shows your columns.
-- ✅ `alembic downgrade -1` removes the table, and `alembic upgrade head` brings it back. Try both once, so you know how migrations move.
-
-### Step 8: Pydantic schemas (`app/schemas/notification.py`)
-1. `NotificationChannel(str, Enum)` with the values `email`, `sms`, `push`.
-2. `NotificationCreate`: the fields the **client** sends (recipient, channel, title, body) with limits (`Field(min_length=1, max_length=...)`). The client does **not** send `id`, `status` or `created_at`.
-3. `NotificationRead`: what you **return**. Add `model_config = ConfigDict(from_attributes=True)` so it can be built from an ORM object.
-- ✅ In a shell, `NotificationCreate(channel="fax", ...)` raises a ValidationError.
-
-### Step 9: Repository (`app/repositories/notification_repository.py`)
-1. A class (or plain functions) that takes the `Session`.
-2. `create(notification) -> Notification`: add, commit, refresh, return.
-3. Optional now, useful soon: `get_by_id(id)`.
-- Rule: **only** DB code here. No Pydantic, no HTTPException.
-
-### Step 10: Service (`app/services/notification_service.py`)
-1. `create_notification(db, payload: NotificationCreate) -> Notification`
-2. Turn the schema into a model (`Notification(**payload.model_dump(), status="pending")`), then call the repository.
-3. This is where future logic goes: dispatch to a sender, put a job on a queue, deduplicate.
-- Rule: no `Request`, no status codes.
-
-### Step 11: Router (`app/api/v1/routes/notifications.py` + `app/api/v1/router.py`)
-1. `router = APIRouter(prefix="/notifications", tags=["notifications"])`
-2. `@router.post("", response_model=NotificationRead, status_code=201)`. The function takes `payload: NotificationCreate` and `db: Session = Depends(get_db)` (or the `Annotated[...]` form), and calls the service.
-3. In `api/v1/router.py`, create an `api_router` and `include_router(notifications.router)`.
-- Rule: keep the route function **thin**, two or three lines.
-
-### Step 12: Wire everything in `app/main.py`
-1. **Fix the existing typo:** `from fastapi import FASTAPI` should be `FastAPI`, or the import fails.
-2. Create `app = FastAPI(title=settings.APP_NAME)`.
-3. `app.include_router(api_router, prefix="/api/v1")`.
-4. Add a simple `GET /health` (it can also run `select 1` against the DB).
-5. Do **not** call `create_all()`. Alembic handles tables.
-- ✅ `uvicorn app.main:app --reload` starts, and http://localhost:8000/docs shows the endpoint.
-
-### Step 13: Test end to end
-```powershell
-Invoke-RestMethod -Method Post -Uri http://localhost:8000/api/v1/notifications `
-  -ContentType "application/json" `
-  -Body '{"recipient":"user@example.com","channel":"email","title":"Welcome","body":"Hi!"}'
+```bash
+alembic upgrade head          # apply every migration not applied yet (safe to run any time)
+alembic current               # which migration the database is on
+alembic history               # all migrations, in order
+alembic check                 # do the models and the database differ?
 ```
-- ✅ You get 201 with an `id` and `status: "pending"`.
-- ✅ `select * from notifications;` in psql shows the row.
-- ✅ Sending `"channel": "fax"` returns 422, and no row is inserted.
 
-### Step 14 (practice Alembic evolution): second migration
-This is why you use Alembic. Change the table **without losing data**:
-1. Add a column to the model, for example `read_at: Mapped[datetime | None]` (nullable), or `priority` with a server default.
-2. `alembic revision --autogenerate -m "add read_at to notifications"`, then review the file and run `alembic upgrade head`.
-3. ✅ Your old rows are still there, with the new column set to NULL or the default.
-4. Run `alembic history` to see the chain of revisions (`down_revision` links them).
+To change a table: edit the model in `app/models/`, then
 
-> **Rule for later:** adding a **NOT NULL** column to a table that already has rows needs a `server_default`, or a 3-step migration (add as nullable → backfill → set NOT NULL).
+```bash
+alembic revision --autogenerate -m "describe the change"
+# open the new file in alembic/versions/ and read it before applying
+alembic upgrade head
+```
+
+A new model must be imported in `app/models/__init__.py`, or Alembic won't see it.
 
 ---
 
-## 7. Common pitfalls
+## Troubleshooting
 
 | Problem | Cause | Fix |
 |---|---|---|
-| Autogenerate produces an **empty** migration | Alembic never imported your model | Import models in `env.py` (through `app/db/base.py`) |
-| `ModuleNotFoundError: app` when running alembic | Running from the wrong folder | Run `alembic` from `notification-sys/`, and check `prepend_sys_path = .` in `alembic.ini` |
-| `created_at` is `None` in the response | Object not refreshed after commit | `session.refresh(obj)` in the repository |
-| Response fails to serialize the model | Missing `from_attributes=True` | Add it to `NotificationRead.model_config` |
-| `connection refused` | Postgres not running, or wrong port | `docker compose ps`, then check the port in `DATABASE_URL` |
-| Table exists, but Alembic wants to create it again | Created with `create_all()` before | Drop it and let Alembic own it (or `alembic stamp head`) |
+| `ECONNREFUSED 127.0.0.1:8000` in Postman | The API isn't running | Start `uvicorn`, keep that terminal open |
+| `No module named 'pika'` (or `sqlalchemy`) | Wrong Python: env not activated, or WSL vs Windows terminal | Activate the same conda env in every terminal; check with `python -c "import sys; print(sys.executable)"` |
+| `No module named 'app'` | Not running from `notification-sys/`, or ran the worker by file path | `cd notification-sys`, run `python -m app.workers.notification_worker` |
+| API won't start: connection refused | PostgreSQL not running | `docker compose up -d` |
+| Status stays `pending` | RabbitMQ was down at publish time | Check the API log, `docker compose ps` |
+| Status stays `queued`, Ready keeps growing | No worker running | Start the worker; check **Consumers** in the UI |
+| Status `failed`, `No sender registered for channel` | Channel missing from the registry | Add it in `senders/registry.py` |
+| Worker doesn't pick up code changes | The worker has no auto-reload | `Ctrl+C` and start it again |
+| `password authentication failed` | `.env` and `docker-compose.yaml` disagree, or another PostgreSQL uses port 5432 | Make them match; or map `5433:5432` and update `.env` |
+| Table not visible in DBeaver | Wrong database, or stale view | Open database `notifications` (not `postgres`), press F5 |
 
 ---
 
-## 8. Roadmap (after phase 1)
+## Roadmap
 
-1. `GET /api/v1/notifications/{id}` and a paginated list endpoint.
-2. Tests with `pytest` + `TestClient`, against a separate test database.
-3. A sender abstraction (an `EmailSender` / `SmsSender` interface) called by the service.
-4. Background processing: FastAPI `BackgroundTasks`, then a real queue (Redis/RabbitMQ + worker) that moves `pending` → `sent`/`failed`.
-5. Retries + an `attempts` column, with an Alembic migration to add it.
-6. Async SQLAlchemy (`create_async_engine`, `AsyncSession`), once you're comfortable with the sync version.
-7. Dockerfile for the app + add it to `docker-compose.yaml`, with `alembic upgrade head` run on startup.
+Done:
+
+- [x] Phase 1: save a notification through one endpoint ([build guide](docs/phase-1-build-guide.md))
+- [x] Phase 2: RabbitMQ queue + worker, simulated senders for every channel
+
+Next:
+
+- [ ] Retry: `POST /api/v1/notifications/{id}/retry` for `failed` and stuck `pending` notifications
+- [ ] Automatic retries with an `attempts` column, backoff, and a dead-letter queue
+- [ ] Transactional outbox, so a notification can never be saved without being queued
+- [ ] `GET /api/v1/notifications/{id}` and a paginated list
+- [ ] Tests with `pytest`
+- [ ] A queue per channel
+- [ ] Real providers (SMTP, SMS gateway, FCM)
+- [ ] Run the API and the worker in Docker

@@ -4,6 +4,7 @@ from datetime import datetime
 from sqlalchemy import DateTime, String, Text, func
 from sqlalchemy.orm import Mapped, mapped_column
 
+from app.core.enums import NotificationStatus
 from app.db.base import Base
 
 
@@ -23,10 +24,12 @@ class Notification(Base):
     body: Mapped[str] = mapped_column(Text)
 
     # --- Set by the system ---
+    # Stored as VARCHAR (not a native Postgres ENUM) so adding a status needs no migration.
+    # Allowed values: NotificationStatus.
     status: Mapped[str] = mapped_column(
         String(20),
-        default="pending",
-        server_default="pending",
+        default=NotificationStatus.PENDING.value,
+        server_default=NotificationStatus.PENDING.value,
         index=True,
     )
 

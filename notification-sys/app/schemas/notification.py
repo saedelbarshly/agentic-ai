@@ -1,14 +1,9 @@
 import uuid
 from datetime import datetime
-from enum import Enum
 
 from pydantic import BaseModel, ConfigDict, Field
 
-
-class NotificationChannel(str, Enum):
-    EMAIL = "email"
-    SMS = "sms"
-    PUSH = "push"
+from app.core.enums import NotificationChannel, NotificationStatus
 
 
 class NotificationCreate(BaseModel):
@@ -30,5 +25,5 @@ class NotificationRead(BaseModel):
     channel: NotificationChannel
     title: str
     body: str
-    status: str
+    status: NotificationStatus
     created_at: datetime
