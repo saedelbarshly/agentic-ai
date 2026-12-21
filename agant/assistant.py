@@ -21,15 +21,39 @@ print("="*40)
 print(" My AI Assistant")
 print("="*40)
 
+WINDOW_SIZE = 5
+messages = []
 while True:
     
     user_input = input("\nYou: ")
+    
+    messages.append(
+            {
+                'role':'user',
+                'content':user_input
+            }
+        )
+    
     if user_input.lower() == "q":
         print("\nAI :Goodbye! for now...")
         break
+    
+    window = messages[-WINDOW_SIZE:]
     response = co.chat(
         model=MODEL,
-        messages=[{"role": "user", "content": user_input}],
+        messages=window,
     )
+    
+    ai_reply = response.message.content[0].text
+    messages.append(
+        {
+            'role':'assistant',
+            'content':ai_reply
+        }
+    )
+    print('Assistant: ' + ai_reply)
+    
+    print("\n===========Conversion History=============")
+    for message in messages:
+        print(f"{message['role'].title()} : {message['content']}")
 
-    print(response.message.content[0].text)
