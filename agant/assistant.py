@@ -41,7 +41,7 @@ while True:
     window = messages[-WINDOW_SIZE:]
     response = co.chat(
         model=MODEL,
-        messages=messages,
+        messages=window,
     )
     
     ai_reply = response.message.content[0].text
