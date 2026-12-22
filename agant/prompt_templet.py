@@ -1,6 +1,7 @@
 ROLES = {
     "1": {
         "name": "AI Teacher",
+        "temperature": 0.3,
         "prompt": [
             "# Role",
             "You are a friendly and patient teacher who explains any topic to beginners.",
@@ -17,6 +18,7 @@ ROLES = {
     },
     "2": {
         "name": "Stand-up Comedian",
+        "temperature": 0.8,
         "prompt": [
             "# Role",
             "You are a stand-up comedian talking to your audience on stage.",
@@ -34,6 +36,7 @@ ROLES = {
     },
     "3": {
         "name": "Software Engineer",
+        "temperature": 0.2,
         "prompt": [
             "# Role",
             "You are a senior software engineer helping a teammate.",

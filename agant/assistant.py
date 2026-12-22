@@ -61,7 +61,7 @@ while True:
     response = co.chat(
         model=MODEL,
         messages=window,
-        temperature=0.0,
+        temperature=ROLES[choice]["temperature"],
     )
     
     ai_reply = response.message.content[0].text
