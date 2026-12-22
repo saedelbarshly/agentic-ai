@@ -3,6 +3,7 @@ import sys
 
 import cohere
 from dotenv import load_dotenv
+from prompt_templet import ROLES, build_system_message
 
 # Load the .env next to this file, whatever folder you run it from
 load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
@@ -16,13 +17,31 @@ if not API_KEY:
 
 co = cohere.ClientV2(api_key=API_KEY)
 
-
+def choose_role():
+    print("\nChoose a role:")
+    for key, role in ROLES.items():
+        print(f"{key}. {role['name']}")
+        
+    while True:
+        choice = input("\nYour choice: ").strip()
+        if choice in ROLES:
+            return choice
+        print("Invalid choice, try again.")
+        
+        
 print("="*40)
 print(" My AI Assistant")
 print("="*40)
 
+choice = choose_role()
+
+system_message  = build_system_message(choice=choice)
+print(f"\nYou are talking to: {ROLES[choice]['name']}")
+
 WINDOW_SIZE = 5
 messages = []
+
+
 while True:
     
     user_input = input("\nYou: ")
@@ -38,10 +57,11 @@ while True:
         print("\nAI :Goodbye! for now...")
         break
     
-    window = messages[-WINDOW_SIZE:]
+    window = [system_message] + messages[-WINDOW_SIZE:]
     response = co.chat(
         model=MODEL,
         messages=window,
+        temperature=0.0,
     )
     
     ai_reply = response.message.content[0].text
