@@ -1,0 +1,52 @@
+My AI Assistant
+
+Project name: My AI Assistant
+Made by: Alsaeed Mohamed Albarshly
+Started: 21 December 2026
+Status: In development
+Type: Command-line chat assistant
+Language: Python
+AI provider: Cohere
+
+About the project
+
+My AI Assistant is a chat program that runs in the terminal. The user picks a role for the assistant and then talks to it. It can also read text files from the data folder and work with what is in them.
+
+Why it was made
+
+The project is part of a repository for learning how to build agentic AI applications. It practises prompts, tools and conversation memory in one small program.
+
+Roles
+
+1. AI Teacher: explains topics to beginners in simple words.
+2. Stand-up Comedian: answers in a funny way.
+3. Software Engineer: helps with writing, fixing and designing software.
+
+Commands
+
+- summarize onnx.txt: gives the main idea and the key points of the file.
+- explain onnx.txt: explains the file step by step for a beginner.
+- ask onnx.txt What is ONNX?: answers the question from the file only. If the answer is not in the file, the assistant says it could not find it.
+- q: ends the chat.
+
+Built-in tools
+
+- Generates a strong random password.
+
+Conversation memory
+
+The assistant sends the last 5 messages to the model with each request, so it can follow the conversation. Nothing is saved after the program closes.
+
+Main files
+
+- assistant.py: runs the chat and handles the commands.
+- tool_manager.py: decides when to use a tool.
+- tools.py: contains the tools.
+- prompt: a folder with the role prompts and the document prompts.
+- data: a folder with the text files the assistant can read.
+
+Limits
+
+- It reads .txt files only, and they must be inside the data folder.
+- It needs a Cohere API key and an internet connection.
+- It has no graphical interface.
