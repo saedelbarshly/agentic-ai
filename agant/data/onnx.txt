@@ -1,0 +1,27 @@
+ONNX
+
+ONNX stands for Open Neural Network Exchange. It is an open format for saving machine learning models so that a model trained in one framework can run in another tool. Facebook and Microsoft started it in 2017, and it is now a Linux Foundation AI & Data project.
+
+The problem it solves
+
+PyTorch, TensorFlow and scikit-learn each save models in their own way. Without a shared format, you often need the training framework installed wherever the model runs. With ONNX, you export the model once and run it with any tool that supports the format.
+
+How it works
+
+An ONNX file describes the model as a graph. Each node is an operation, such as matrix multiplication, and the edges carry the data between operations. The file also holds the trained weights, although very large models keep them in separate files. The available operations are grouped into numbered versions called opsets, and the tool running the model must support the opset it was exported with.
+
+Typical steps
+
+1. Train a model, for example in PyTorch.
+2. Export it to a .onnx file.
+3. Load the file with ONNX Runtime and run predictions.
+
+ONNX and ONNX Runtime
+
+ONNX is the file format. ONNX Runtime is a separate engine from Microsoft that runs ONNX models. It works on CPUs, GPUs and mobile devices, and can be used from languages such as Python, C++, C# and Java.
+
+Limits
+
+- Some models are hard to export, especially ones with custom operations or logic that changes with the input.
+- Results can differ slightly from the original model, so compare the outputs after exporting.
+- It is mainly used for running trained models, not for training them.
