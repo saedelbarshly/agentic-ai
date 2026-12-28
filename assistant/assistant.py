@@ -1,11 +1,12 @@
-import os
 import sys
 
-import cohere
-from dotenv import load_dotenv
+from pydantic import ValidationError
+
+from llm.base import LLMProvider
+from llm.enums import ProviderEnum
+from llm.factory import Factory
 from prompt import (
-    ROLES,
-    ask_about_document,
+    answer_from_document,
     build_system_message,
     explain,
     summarize,
@@ -14,39 +15,34 @@ from prompt import (
 from tool_manager import excute_tool
 from tools import find_data_file, read_txt_files
 
-# Load the .env next to this file, whatever folder you run it from
-load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
 
-API_KEY = os.getenv("COHERE_API_KEY")
-MODEL = os.getenv("COHERE_MODEL")
+class Assistant:
+    """Answers the user through any LLM provider."""
 
-if not API_KEY:
-    sys.exit("COHERE_API_KEY is missing. Add it to agant/.env")
-    
+    def __init__(self, provider: LLMProvider) -> None:
+        self._provider = provider
 
-co = cohere.ClientV2(api_key=API_KEY)
+    def reply(self, messages: list[dict[str, str]], temperature: float = 0.3) -> str:
+        """Send the conversation to the provider and return its reply."""
+        return self._provider.generate(messages, temperature)
 
-def choose_role():
-    print("\nChoose a role:")
-    for key, role in ROLES.items():
-        print(f"{key}. {role['name']}")
-        
-    while True:
-        choice = input("\nYour choice: ").strip()
-        if choice in ROLES:
-            return choice
-        print("Invalid choice, try again.")
-        
-        
+
+try:
+    provider = Factory().create_llm_provider(ProviderEnum.COHERE)
+except ValidationError as error:
+    # Show the names only, the full error can print values from .env
+    names = ", ".join(str(item["loc"][0]) for item in error.errors())
+    sys.exit(f"Missing or invalid settings: {names}. Check assistant/.env")
+
+assistant = Assistant(provider)
+
 print("="*40)
 print(" My AI Assistant")
 print("="*40)
 
-choice = choose_role()
+system_message = build_system_message()
 
-system_message  = build_system_message(choice=choice)
-print(f"\nYou are talking to: {ROLES[choice]['name']}")
-
+TEMPERATURE = 0.3
 WINDOW_SIZE = 5
 messages = []
 
@@ -76,12 +72,12 @@ while True:
             case "ask" if ask_filename.lower().endswith(".txt"):
                 if not question.strip():
                     raise ValueError("Write your question after the file name, e.g. ask onnx.txt What is ONNX?")
-                user_input = ask_about_document(read_txt_files(ask_filename), question)
+                user_input = answer_from_document(read_txt_files(ask_filename), question)
                 is_document_question = True
             case _ if mentioned_file:
                 # The model must know this text is the file the question mentions
                 content = f"File name: {mentioned_file}\n\n{read_txt_files(mentioned_file)}"
-                user_input = ask_about_document(content, user_input)
+                user_input = answer_from_document(content, user_input)
                 is_document_question = True
             case _:
                 tool_result = excute_tool(user_prompt=user_input)
@@ -105,13 +101,7 @@ while True:
         break
     
     window = [system_message] + messages[-WINDOW_SIZE:]
-    response = co.chat(
-        model=MODEL,
-        messages=window,
-        temperature=ROLES[choice]["temperature"],
-    )
-    
-    ai_reply = response.message.content[0].text
+    ai_reply = assistant.reply(window, TEMPERATURE)
     
     # Keep only the question, so "answer from the document only" ends here
     if is_document_question:
@@ -125,7 +115,7 @@ while True:
     )
     print('Assistant: ' + ai_reply)
     
-    print("\n===========Conversion History=============")
-    for message in messages:
-        print(f"{message['role'].title()} : {message['content']}")
+    # print("\n===========Conversion History=============")
+    # for message in messages:
+    #     print(f"{message['role'].title()} : {message['content']}")
 
