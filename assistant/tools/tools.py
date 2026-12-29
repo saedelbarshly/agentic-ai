@@ -3,12 +3,18 @@ from difflib import get_close_matches
 from pathlib import Path
 import secrets
 import string
+from typing import Annotated
 
-# The data folder next to this file, whatever folder you run it from
-DATA_DIR = Path(__file__).resolve().parent / "data"
+from pydantic import Field
+
+from tools.registry import registry
+
+# The data folder in assistant/, whatever folder you run it from
+DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 
 
-def get_current_time():
+@registry.tool()
+def get_current_time() -> str:
     """Get the current local date and time.
 
     Use this when the user asks what time it is, what today's date is,
@@ -20,13 +26,22 @@ def get_current_time():
     return datetime.now().strftime("%d-%m-%Y %I:%M %p")
 
 
-def calc_age(birth_date):
+@registry.tool()
+def calc_age(
+    birth_date: Annotated[
+        str,
+        Field(
+            description=(
+                'The birth date as "DD-MM-YYYY", e.g. "25-08-1998". Convert any '
+                "other format to this one. It cannot be in the future."
+            )
+        ),
+    ],
+) -> int:
     """Calculate a person's age in full years from their birth date.
 
-    Use this when the user gives a birth date and asks how old someone is.
-
-    Args:
-        birth_date (str): The birth date as "DD-MM-YYYY", e.g. "25-08-1998".
+    Use this when the user gives a full birth date and asks how old someone
+    is. If the day, month or year is missing, ask for it first.
 
     Returns:
         int: The age in full years today.
@@ -47,14 +62,26 @@ def calc_age(birth_date):
     return age
 
 
-def generate_password(length=12):
+# The password goes straight to the user, the model never sees it
+@registry.tool(return_direct=True)
+def generate_password(
+    length: Annotated[
+        int,
+        Field(
+            ge=8,
+            le=128,
+            description=(
+                "Number of characters. Leave it out if the user does not give "
+                "a length."
+            ),
+        ),
+    ] = 12,
+) -> str:
     """Generate a strong random password.
 
-    Use this when the user asks for a new password. It always contains
-    a lowercase letter, an uppercase letter, a digit and a symbol.
-
-    Args:
-        length (int): Number of characters, from 8 to 128. Defaults to 12.
+    Use this only when the user asks for a new password, not for general
+    questions about passwords. It always contains a lowercase letter, an
+    uppercase letter, a digit and a symbol.
 
     Returns:
         str: The generated password.
@@ -105,14 +132,22 @@ def find_data_file(message):
     return None
 
 
-def read_txt_files(filename):
+@registry.tool()
+def read_txt_files(
+    filename: Annotated[
+        str,
+        Field(
+            description=(
+                "The file name inside the data folder, with the .txt extension, "
+                'e.g. "project.txt".'
+            )
+        ),
+    ],
+) -> str:
     """Read a text file from the data folder.
 
     Use this when the user asks to read, open or show the contents of a
     .txt file, or asks a question about what is in one.
-
-    Args:
-        filename (str): The file name inside the data folder, e.g. "data.txt".
 
     Returns:
         str: The full text of the file. Empty if the file is empty.
