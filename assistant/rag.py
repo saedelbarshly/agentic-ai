@@ -24,4 +24,4 @@ answer = provider.generate(
         {"role": "user", "content": answer_from_document(context, user_input)},
     ]
 )
-print(f"\nAI: {answer}")
+print(f"\nAI: {answer.text}")
